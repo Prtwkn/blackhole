@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black Hole</title>
+<meta name="claude:search" content="A real-time black and white black hole in WebGL with gravitational lensing, a long spinning accretion disk, a photon ring and lensed stars. Drag to tilt, scroll or pinch to zoom in close. Similar to the Interstellar Gargantua visual.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<style>
+  :root { --bg: #000; --fg: #e8e8e8; box-sizing: border-box; }
+  *     { box-sizing: inherit; }
+
+  html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+
+  canvas {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%;
+    display: block;
+    touch-action: none;  
+    cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+
+  #hint {
+    position: fixed; left: 0; right: 0;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 22px);
+    text-align: center;
+    color: var(--fg);
+    font: 500 11px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: .26em; text-transform: uppercase;
+    opacity: .5; pointer-events: none;
+    transition: opacity 1.2s;
+  }
+  #hint.off { opacity: 0; }
+
+  #err {
+    display: none; position: fixed; inset: 0; place-items: center;
+    padding: 24px; text-align: center;
+    color: var(--fg); font: 14px system-ui, sans-serif;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="view" aria-label="Real-time black hole simulation"></canvas>
+<div id="hint">Drag to tilt &middot; Scroll or pinch to zoom</div>
+<div id="err">WebGL is not available on this device.</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var CONFIG = {
+    startDistance: 30,     
+    minDistance:   2.4,    
+    maxDistance:   70,
+    startPitch:    0.14,   
+    maxPixels:     2.4e6,  
+    minScale:      0.4,    
+    targetFrameMs: 20      
+  };
+
+  var VERTEX_SRC = "attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }";
+
+  var FRAGMENT_SRC = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec2  uCam;     // x = yaw, y = pitch
+uniform float uDist;    // camera distance
+uniform float uFocal;   // bigger = more zoomed-in lens
+
+// Disk edges, in units of the horizon radius.
+const float DISK_IN  = 2.9;    // roughly the innermost stable orbit
+const float DISK_OUT = 18.0;   // long, wide disk
+
+// --- small hash helpers (no sin(), cheaper and stable on phones) ---
+float hash12(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * .1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float hash13(vec3 q) {
+  q = fract(q * .1031);
+  q += dot(q, q.zyx + 31.32);
+  return fract((q.x + q.y) * q.z);
+}
+
+// Value noise that wraps in y, so the disk has no seam where the angle loops.
+float wrapNoise(vec2 p, float period) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float y0 = mod(i.y, period);
+  float y1 = mod(i.y + 1.0, period);
+  float a = hash12(vec2(i.x,       y0));
+  float b = hash12(vec2(i.x + 1.0, y0));
+  float c = hash12(vec2(i.x,       y1));
+  float d = hash12(vec2(i.x + 1.0, y1));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// One layer of stars: a random dot in some of the cells of a 3D grid.
+float starLayer(vec3 dir, float density, float cutoff) {
+  vec3 g  = dir * density;
+  vec3 id = floor(g);
+  float h = hash13(id);
+  if (h < cutoff) return 0.0;
+  vec3 local  = fract(g) - 0.5;
+  vec3 offset = (vec3(hash13(id + 7.1), hash13(id + 13.3), hash13(id + 19.7)) - 0.5) * 0.5;
+  float bright = (h - cutoff) / (1.0 - cutoff);
+  return smoothstep(0.16, 0.0, length(local - offset)) * (0.3 + 0.7 * bright);
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / min(uRes.x, uRes.y);
+
+  // Camera orbiting the origin, always looking at the hole.
+  float cp = cos(uCam.y), sp = sin(uCam.y);
+  vec3 camPos  = uDist * vec3(cp * sin(uCam.x), sp, cp * cos(uCam.x));
+  vec3 forward = -normalize(camPos);
+  vec3 right   = normalize(cross(forward, vec3(0.0, 1.0, 0.0)));
+  vec3 up      = cross(right, forward);
+
+  vec3 pos = camPos;
+  vec3 dir = normalize(uv.x * right + uv.y * up + uFocal * forward);
+
+  // Angular momentum of the photon is conserved, so h^2 is computed once.
+  vec3  L  = cross(pos, dir);
+  float h2 = dot(L, L);
+
+  float light = 0.0;       // brightness collected along the ray
+  float transmit = 1.0;    // how much light still gets through the disk
+  bool  swallowed = false;
+
+  for (int i = 0; i < 140; i++) {
+    float r2 = dot(pos, pos);
+    float r  = sqrt(r2);
+
+    if (r < 1.0) { swallowed = true; break; }              // fell past the horizon
+    if (r2 > 900.0 && dot(pos, dir) > 0.0) break;          // escaped to the sky
+
+    // Bigger steps far away, tiny ones near the hole.
+    float step = clamp(0.07 * r, 0.03, 1.6);
+
+    // Schwarzschild light bending: a = -1.5 * h^2 * pos / r^5
+    dir = normalize(dir - 1.5 * h2 * pos / (r2 * r2 * r) * step);
+    vec3 next = pos + dir * step;
+
+    // Did this step cross the disk plane (y = 0)?
+    if (pos.y * next.y < 0.0) {
+      vec3  hit = mix(pos, next, pos.y / (pos.y - next.y));
+      float hr  = length(hit.xz);
+
+      if (hr > DISK_IN - 0.3 && hr < DISK_OUT) {
+        float innerFade = smoothstep(DISK_IN - 0.3, DISK_IN + 0.5, hr);
+        float outerFade = 1.0 - smoothstep(DISK_OUT - 9.0, DISK_OUT, hr);
+
+        // Angle as 0..1, shifted over time. Inner gas orbits faster (Kepler).
+        float angle = atan(hit.z, hit.x) * 0.15915494 + 0.5;
+        float spin  = angle + uTime * 0.6 * pow(hr, -1.5);
+
+        // Three noise octaves stretched along the orbit give long streaks.
+        float n = wrapNoise(vec2(hr *  6.0, spin *  48.0),  48.0) * 0.55
+                + wrapNoise(vec2(hr * 13.0, spin *  96.0),  96.0) * 0.30
+                + wrapNoise(vec2(hr * 28.0, spin * 192.0), 192.0) * 0.15;
+        float clumps = smoothstep(0.2, 0.9, n);
+
+        // Doppler beaming: the side moving toward us glows much brighter.
+        vec3  tangent = normalize(vec3(-hit.z, 0.0, hit.x));
+        float speed   = 0.9 * inversesqrt(hr);
+        float doppler = 1.0 / (1.0 - speed * dot(tangent, -dir));
+
+        float glow = pow(3.0 / hr, 1.7) * 2.4 * (0.3 + 1.4 * clumps);
+        light += transmit * glow * doppler * doppler * doppler * innerFade * outerFade;
+
+        float opacity = clamp(0.35 + 0.5 * clumps, 0.0, 1.0) * innerFade * outerFade;
+        transmit *= 1.0 - opacity * 0.85;
+      }
+    }
+    pos = next;
+  }
+
+  // Background stars, seen through the bent ray direction.
+  if (!swallowed) {
+    float stars = starLayer(dir, 55.0, 0.97) + 0.6 * starLayer(dir, 110.0, 0.985);
+    light += transmit * stars * 0.9;
+  }
+
+  // Tone map, soft vignette, and a hint of dither noise to kill banding.
+  float c = 1.0 - exp(-light * 1.1);
+  vec2 q = gl_FragCoord.xy / uRes - 0.5;
+  c *= 1.0 - 0.55 * dot(q, q);
+  c += (hash12(gl_FragCoord.xy + fract(uTime) * 91.0) - 0.5) * 0.008;
+
+  gl_FragColor = vec4(vec3(clamp(c, 0.0, 1.0)), 1.0);
+}
+`;
+
+  var canvas = document.getElementById("view");
+  var hint   = document.getElementById("hint");
+  var errBox = document.getElementById("err");
+
+  var gl, program, uniforms = {};
+  var maxScale = Math.min(window.devicePixelRatio || 1, 1.5);
+  var scale = maxScale;
+
+  var reduceMotion = window.matchMedia &&
+                     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  var cam  = { yaw: 0, pitch: CONFIG.startPitch, yawGoal: 0, pitchGoal: CONFIG.startPitch };
+  var zoom = { dist: CONFIG.startDistance, goal: CONFIG.startDistance };
+
+  var pointers = new Map();
+  var pinchLast = 0;
+
+  var lastTime = 0, clock = 0, frameMs = 16, frameCount = 0, rafId = 0;
+
+  // WebGL
+  function compile(type, source) {
+    var shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(shader));
+    }
+    return shader;
+  }
+
+  function setup() {
+    gl = canvas.getContext("webgl", {
+      antialias: false, alpha: false, depth: false, stencil: false,
+      powerPreference: "high-performance"
+    });
+    if (!gl) { errBox.style.display = "grid"; return false; }
+
+    program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SRC));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SRC));
+    gl.linkProgram(program);
+    gl.useProgram(program);
+
+    var buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    var loc = gl.getAttribLocation(program, "p");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    ["uRes", "uTime", "uCam", "uDist", "uFocal"].forEach(function (name) {
+      uniforms[name] = gl.getUniformLocation(program, name);
+    });
+
+    resize();
+    return true;
+  }
+
+  function resize() {
+    var w = canvas.clientWidth  || window.innerWidth;
+    var h = canvas.clientHeight || window.innerHeight;
+
+    var s = scale;
+    if (w * h * s * s > CONFIG.maxPixels) s = Math.sqrt(CONFIG.maxPixels / (w * h));
+
+    canvas.width  = Math.max(2, Math.round(w * s));
+    canvas.height = Math.max(2, Math.round(h * s));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform2f(uniforms.uRes, canvas.width, canvas.height);
+
+    gl.uniform1f(uniforms.uFocal, w < h ? 0.9 : 1.4);
+  }
+
+  function draw(now) {
+    rafId = requestAnimationFrame(draw);
+
+    var dt = Math.min((now - lastTime) / 1000, 0.1);
+    lastTime = now;
+    if (dt <= 0) return;
+
+    clock += dt * (reduceMotion ? 0.25 : 1);
+
+    if (pointers.size === 0) {
+      cam.yawGoal += dt * (reduceMotion ? 0.005 : 0.02);
+      var idlePitch = CONFIG.startPitch + Math.sin(clock * 0.2) * 0.03;
+      cam.pitchGoal += (idlePitch - cam.pitchGoal) * Math.min(1, dt * 0.8);
+    }
+
+    var ease = 1 - Math.exp(-dt * 7);
+    cam.yaw   += (cam.yawGoal   - cam.yaw)   * ease;
+    cam.pitch += (cam.pitchGoal - cam.pitch) * ease;
+    zoom.dist += (zoom.goal - zoom.dist) * (1 - Math.exp(-dt * 6));
+
+    gl.uniform1f(uniforms.uTime, clock);
+    gl.uniform2f(uniforms.uCam, cam.yaw, cam.pitch);
+    gl.uniform1f(uniforms.uDist, zoom.dist);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    adaptQuality(dt);
+  }
+
+  function adaptQuality(dt) {
+    frameMs += (dt * 1000 - frameMs) * 0.08;
+    if (++frameCount % 45 !== 0) return;
+
+    var next = scale;
+    if (frameMs > CONFIG.targetFrameMs) next = Math.max(CONFIG.minScale, scale * 0.85);
+    else if (frameMs < 12 && scale < maxScale) next = Math.min(maxScale, scale * 1.1);
+
+    if (Math.abs(next - scale) > 0.01) { scale = next; resize(); }
+  }
+
+  function clampZoom(d) {
+    return Math.max(CONFIG.minDistance, Math.min(CONFIG.maxDistance, d));
+  }
+  function hideHint() { hint.classList.add("off"); }
+
+  function pinchDistance() {
+    var pts = Array.from(pointers.values());
+    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+  }
+
+  canvas.addEventListener("pointerdown", function (e) {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    canvas.setPointerCapture(e.pointerId);
+    if (pointers.size === 2) pinchLast = pinchDistance();
+    hideHint();
+  });
+
+  canvas.addEventListener("pointermove", function (e) {
+    var p = pointers.get(e.pointerId);
+    if (!p) return;
+
+    if (pointers.size === 1) {
+      cam.yawGoal -= (e.clientX - p.x) * 0.005;
+      cam.pitchGoal = Math.max(-0.9, Math.min(0.9, cam.pitchGoal + (e.clientY - p.y) * 0.004));
+    }
+    p.x = e.clientX;
+    p.y = e.clientY;
+
+    if (pointers.size === 2) {
+      var d = pinchDistance();
+      if (pinchLast > 0) zoom.goal = clampZoom(zoom.goal * (pinchLast / d));
+      pinchLast = d;
+    }
+  });
+
+  function release(e) { pointers.delete(e.pointerId); pinchLast = 0; }
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+
+  canvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    zoom.goal = clampZoom(zoom.goal * Math.exp(e.deltaY * 0.0012));
+    hideHint();
+  }, { passive: false });
+
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "+" || e.key === "=") zoom.goal = clampZoom(zoom.goal * 0.85);
+    if (e.key === "-" || e.key === "_") zoom.goal = clampZoom(zoom.goal / 0.85);
+  });
+
+  if (window.ResizeObserver) {
+    new ResizeObserver(function () { if (gl) resize(); }).observe(canvas);
+  } else {
+    window.addEventListener("resize", function () { if (gl) resize(); });
+  }
+
+  canvas.addEventListener("webglcontextlost", function (e) {
+    e.preventDefault();
+    cancelAnimationFrame(rafId);
+  });
+  canvas.addEventListener("webglcontextrestored", function () {
+    if (setup()) { lastTime = performance.now(); rafId = requestAnimationFrame(draw); }
+  });
+
+  document.addEventListener("visibilitychange", function () { lastTime = performance.now(); });
+  setTimeout(hideHint, 7000);
+
+  try {
+    if (setup()) { lastTime = performance.now(); rafId = requestAnimationFrame(draw); }
+  } catch (err) {
+    errBox.style.display = "grid";
+    console.error(err);
+  }
+})();
+</script>
+</body>
+</html>
